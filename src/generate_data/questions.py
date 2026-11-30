@@ -45,6 +45,9 @@ DEFAULT_SETTINGS = {
     "per_scene": 16,
     "families": ["A", "B", "C", "D", "F", "G"],
     "max_per_template": 2,
+    # Candidates whose answer has more words are discarded (None: no limit).
+    # 2 removes "cube and sphere" (G_closest_pair), the only 3-word answers.
+    "max_answer_words": None,
     # Answer balancing across a split: once a template has `balance_warmup`
     # questions, an answer whose share exceeds balance_slack / (number of
     # answers seen) is not asked again until the others catch up.
@@ -88,6 +91,9 @@ def validate_settings(settings):
         raise ValueError("questions.per_scene doit être un entier strictement positif.")
     if not isinstance(merged["max_per_template"], int) or merged["max_per_template"] < 1:
         raise ValueError("questions.max_per_template doit être un entier strictement positif.")
+    words = merged["max_answer_words"]
+    if words is not None and (not isinstance(words, int) or words < 1):
+        raise ValueError("questions.max_answer_words doit être null ou un entier strictement positif.")
     low, high = merged["partial_range"]
     if not 0 <= low < high < merged["unoccluded_min_fraction"] <= 1:
         raise ValueError("questions.partial_range doit être croissant et sous unoccluded_min_fraction.")
@@ -808,6 +814,8 @@ def scene_candidates(truth, settings):
         if spec.needs_visibility and not sc.has_visibility:
             continue
         found = spec.function(sc)
+        if settings["max_answer_words"] is not None:
+            found = [c for c in found if len(c.answer.split()) <= settings["max_answer_words"]]
         if found:
             candidates[name] = found
     return candidates
@@ -907,12 +915,20 @@ def main():
     parser.add_argument("--config", type=Path,
                         help="JSON file with a 'questions' section (default: the dataset's generation_config.json)")
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--max-answer-words", type=int,
+                        help="override questions.max_answer_words (e.g. 2 keeps 1- and 2-word answers)")
     parser.add_argument("--stats", action="store_true", help="only print statistics of existing questions")
     args = parser.parse_args()
     if not args.stats:
         config_path = args.config or args.dataset / "generation_config.json"
         config = json.loads(config_path.read_text()) if config_path.is_file() else {}
-        generate_dataset_questions(args.dataset, copy.deepcopy(config.get("questions", {})), args.overwrite)
+        settings = copy.deepcopy(config.get("questions", {}))
+        if args.max_answer_words is not None:
+            settings["max_answer_words"] = args.max_answer_words
+        settings = validate_settings(settings)
+        generate_dataset_questions(args.dataset, settings, args.overwrite)
+        # Record the settings actually used, next to the dataset's own config.
+        (args.dataset / "questions_settings.json").write_text(json.dumps(settings, indent=2) + "\n")
     summarize(args.dataset)
 
 

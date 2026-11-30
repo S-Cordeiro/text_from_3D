@@ -212,6 +212,14 @@ scene, so every object can be named. Each scene also gets `questions.json`.
 .venv/bin/python src/generate_data/generate_dataset.py --config src/generate_data/occlusion_questions_config.json --output dataset_occlusion_questions
 ```
 
+An interrupted run is completed with `--resume` (only `--output`; the saved
+`generation_config.json` is reused). Complete scenes are kept, `.scene_*`
+temporaries are deleted, and existing questions are replayed through the
+answer balancer, so the result is byte-identical to an uninterrupted run. A
+replay that does not reproduce a saved `questions.json` stops the resume. On
+Bentley, `scripts/resume_generation_bentley.sbatch DATASET [CAMPAIGN PLAN]`
+resumes, checks every split and can then submit a vision campaign.
+
 | Parameter | Meaning |
 | --- | --- |
 | `objects.linked_scale_axes_by_type` | Scale axes copied from the first axis of each group: `{"sphere": [[0, 1, 2]]}` keeps spheres round, `{"cylinder": [[0, 1]]}` keeps cylinder sections circular. |

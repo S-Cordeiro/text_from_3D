@@ -509,17 +509,43 @@ def build_scene(settings, seed):
     return scene, objects, cameras, visibility, stride
 
 
+def replay_questions(scene_dir, settings, seed, balancer):
+    """Feed an existing scene to the balancer, as an uninterrupted run would.
+
+    Later scenes then get exactly the questions of a run that never stopped.
+    The replay must reproduce the saved questions, or the resume is refused.
+    """
+    if "questions" not in settings:
+        return
+    truth = json.loads((scene_dir / "ground_truth.json").read_text())
+    replayed = scene_questions.generate_scene_questions(
+        truth, settings["questions"], random.Random(seed ^ 0x9E57), balancer)
+    if json.loads(json.dumps(replayed)) != json.loads((scene_dir / "questions.json").read_text()):
+        raise SystemExit(f"{scene_dir} : questions différentes à la relecture, reprise refusée.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("generation_config.json"))
+    parser.add_argument("--config", type=Path)
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] / "dataset")
     parser.add_argument("--train", type=int)
     parser.add_argument("--val", type=int)
     parser.add_argument("--test", type=int)
     parser.add_argument("--seed", type=int)
+    parser.add_argument("--resume", action="store_true",
+                        help="complete an interrupted run in --output with its saved configuration")
     argv = sys.argv[sys.argv.index("--")+1:] if "--" in sys.argv else sys.argv[1:]
     args = parser.parse_args(argv)
-    config = json.loads(args.config.read_text())
+    if args.resume:
+        saved = args.output / "generation_config.json"
+        if not saved.is_file():
+            parser.error(f"--resume : {saved} introuvable.")
+        if any(v is not None for v in (args.config, args.train, args.val, args.test, args.seed)):
+            parser.error("--resume reprend la configuration enregistrée : ne pas passer --config, splits ou --seed.")
+        config = json.loads(saved.read_text())
+    else:
+        config_path = args.config or Path(__file__).with_name("generation_config.json")
+        config = json.loads(config_path.read_text())
     if args.seed is not None:
         config["seed"] = args.seed
     for split in ("train", "val", "test"):
@@ -535,22 +561,30 @@ def main():
     for settings in effective.values():
         validate_config(settings)
     # Never mix a new run with existing data or silently overwrite scenes.
-    if args.output.exists() and any(args.output.iterdir()):
-        parser.error(f"Le dossier {args.output} n'est pas vide. Choisir un autre --output.")
-    args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / "generation_config.json").write_text(json.dumps(config, indent=2) + "\n")
+    if not args.resume:
+        if args.output.exists() and any(args.output.iterdir()):
+            parser.error(f"Le dossier {args.output} n'est pas vide. Choisir un autre --output ou --resume.")
+        args.output.mkdir(parents=True, exist_ok=True)
+        (args.output / "generation_config.json").write_text(json.dumps(config, indent=2) + "\n")
     for split, count in config["splits"].items():
         split_dir = args.output / split
         split_dir.mkdir(exist_ok=True)
+        # A scene directory appears by atomic rename, so leftovers of an
+        # interrupted render are incomplete temporaries.
+        for stale in split_dir.glob(".scene_*"):
+            shutil.rmtree(stale)
         # Answer counts are balanced across the whole split.
         balancer = scene_questions.AnswerBalancer()
         for index in range(count):
             seed = scene_seed(config["seed"], split, index)
             settings = effective[split]
+            destination = split_dir / f"scene_{index:06d}"
+            if destination.exists():  # Only with --resume.
+                replay_questions(destination, settings, seed, balancer)
+                continue
             scene, objects, cameras, visibility, stride = build_scene(settings, seed)
             if visibility is not None and not occlusion_satisfied(visibility, settings.get("occlusion", {})):
                 print(f"Warning: occlusion requirement not met for {split}/{index}", flush=True)
-            destination = split_dir / f"scene_{index:06d}"
             temporary = Path(tempfile.mkdtemp(prefix=".scene_", dir=split_dir))
             try:
                 for view, camera in enumerate(cameras):

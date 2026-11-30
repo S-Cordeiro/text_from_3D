@@ -52,7 +52,8 @@
     "layout_attempts": 30
   },
   "questions": {
-    "per_scene": 16
+    "per_scene": 16,
+    "max_answer_words": 2
   },
   "split_overrides": {}
 }
