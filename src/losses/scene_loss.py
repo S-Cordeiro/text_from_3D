@@ -5,9 +5,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from .geometric_utils import (
+    geodesic_angle,
     geodesic_rotation_loss,
     matrix_rotation_loss,
     object_rotation_angle,
+    object_rotation_geodesic_loss,
     object_rotation_loss,
     rotation_6d_to_matrix,
 )
@@ -39,8 +41,14 @@ class SceneLoss(nn.Module):
         no_object_weight=0.1,
         class_cost=1.0,
         position_cost=1.0,
+        rotation_loss="frobenius",
     ):
+        """rotation_loss: 'frobenius' (squared chordal distance, the default) or
+        'geodesic' (angle in radians, same symmetries) for objects and cameras."""
         super().__init__()
+        if rotation_loss not in ("frobenius", "geodesic"):
+            raise ValueError("rotation_loss must be 'frobenius' or 'geodesic'")
+        self.rotation_loss = rotation_loss
 
         self.weights = {
             "object_class": 1.0,
@@ -134,7 +142,9 @@ class SceneLoss(nn.Module):
             classes = torch.cat(matched_classes)
             predicted_matrices = rotation_6d_to_matrix(torch.cat(predicted_rotations))
             target_matrices = torch.cat(target_rotations)
-            object_rotation = object_rotation_loss(predicted_matrices, target_matrices, classes)
+            rotation_term = (object_rotation_loss if self.rotation_loss == "frobenius"
+                             else object_rotation_geodesic_loss)
+            object_rotation = rotation_term(predicted_matrices, target_matrices, classes)
             with torch.no_grad():
                 rotation_angle = object_rotation_angle(predicted_matrices, target_matrices, classes)
         else:
@@ -274,10 +284,10 @@ class SceneLoss(nn.Module):
         )
 
         predicted_rotations = rotation_6d_to_matrix(predicted_poses)
-        camera_rotation = matrix_rotation_loss(
-            predicted_rotations,
-            target_rotations,
-        )
+        if self.rotation_loss == "frobenius":
+            camera_rotation = matrix_rotation_loss(predicted_rotations, target_rotations)
+        else:
+            camera_rotation = geodesic_angle(predicted_rotations, target_rotations).mean()
 
         with torch.no_grad():
             camera_rotation_angle = geodesic_rotation_loss(predicted_rotations, target_rotations)

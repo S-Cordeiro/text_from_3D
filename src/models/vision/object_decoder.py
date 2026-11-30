@@ -50,16 +50,19 @@ class ObjectDecoder(nn.Module):
         self.object_queries = nn.Embedding(self.n_objects, config.d_model)
         self.blocks = nn.ModuleList([ObjectDecoderBlock(config) for _ in range(self.odconfig.n_layers)])
 
-    def forward(self, visual_tokens):
+    def forward(self, visual_tokens, return_intermediate=False):
+        """Final queries, or the list of the queries after every block (DETR auxiliary losses)."""
         B = visual_tokens.shape[0]
 
         queries = self.object_queries.weight.unsqueeze(0)
         queries = queries.expand(B, -1, -1)
 
+        intermediate = []
         for block in self.blocks:
             queries = block(queries, visual_tokens)
+            intermediate.append(queries)
 
-        return queries
+        return intermediate if return_intermediate else queries
 
 class ObjectPredictionHead(nn.Module):
 

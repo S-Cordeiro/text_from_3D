@@ -19,23 +19,57 @@ from torch.utils.data import DataLoader, Subset
 from transformers import AutoImageProcessor
 
 from src.dataset.scene_dataset import SceneDataset, collate_scenes
+from src.dataset.feature_dataset import FeatureSceneDataset
 from src.losses.scene_loss import SceneLoss
-from src.models.vision.config import SceneModelConfig
+from src.models.vision.config import (
+    SceneModelConfig, MultiViewConfig, ObjectDecoderConfig, CameraDecoderConfig,
+)
 from src.vision_audit import audit_dataset
 from src.models.vision.model import SceneModel, without_scale_head
 
 
-def predict(model, images, device):
+def predict(model, images, device, view_ids=None, aux=False):
     """Run the model in bf16 and keep geometry losses in float32."""
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-        predictions = model(images.to(device))
+        predictions = model(images.to(device), view_ids=None if view_ids is None else view_ids.to(device),
+                            aux=aux)
+    as_float = lambda values: {name: value.float() for name, value in values.items()}
     return {
-        group: {name: value.float() for name, value in values.items()}
+        group: [as_float(v) for v in values] if group == 'aux_objects' else as_float(values)
         for group, values in predictions.items()
     }
 
 
+def drop_views(images, targets):
+    """Keep view 0 (the reference frame) and a random subset of the others.
+
+    One view count per microbatch (uniform in 1..V), different views per scene.
+    Returns the kept tokens, (B, k) camera slots and targets restricted to them.
+    """
+    B, V = images.shape[:2]
+    k = int(torch.randint(1, V + 1, ()))
+    view_ids = torch.stack([torch.cat((torch.zeros(1, dtype=torch.long), torch.randperm(V - 1)[:k - 1] + 1))
+                            for _ in range(B)])
+    kept = torch.stack([images[b, view_ids[b]] for b in range(B)])
+    targets = [dict(t, cameras={name: value[view_ids[b]] for name, value in t['cameras'].items()})
+               for b, t in enumerate(targets)]
+    return kept, view_ids, targets
+
+
+def select_cameras(predictions, view_ids):
+    """Camera predictions of the given slots only, to compare with subset targets."""
+    index = view_ids.to(predictions['cameras']['position'].device)
+    predictions['cameras'] = {name: value.gather(1, index[:, :, None].expand(-1, -1, value.shape[-1]))
+                              for name, value in predictions['cameras'].items()}
+    return predictions
+
+
 OBJECT_TERMS = ('object_class', 'object_position', 'object_rotation')
+
+
+def dino_parameters(model):
+    dino = model.visual_encoder.dino
+    return [] if dino is None else list(dino.parameters())
 
 
 def objects_total(metrics, weights):
@@ -176,6 +210,20 @@ def main():
     parser.add_argument('--d-model', type=int, default=256)
     parser.add_argument('--mv-layers', type=int, default=4)
     parser.add_argument('--dino-unfreeze-blocks', type=int, default=0)
+    parser.add_argument('--backbone', choices=('dinov2_small', 'dinov3_small'), default='dinov2_small')
+    parser.add_argument('--features', type=Path,
+                        help='Cached DINOv2 tokens (scripts/extract_dino_features.py) instead of images')
+    parser.add_argument('--dino-layers', type=int, nargs='+', default=[12],
+                        help='With --features: cached DINO layers, concatenated if several')
+    parser.add_argument('--obj-layers', type=int, default=2, help='Object decoder blocks')
+    parser.add_argument('--cam-layers', type=int, default=1, help='Camera decoder blocks')
+    parser.add_argument('--mv-attention', choices=('full', 'per_view'), default='full')
+    parser.add_argument('--no-camera-embedding', action='store_true')
+    parser.add_argument('--rotation-loss', choices=('frobenius', 'geodesic'), default='frobenius')
+    parser.add_argument('--aux-loss', action='store_true',
+                        help='DETR auxiliary object losses after every earlier decoder block')
+    parser.add_argument('--view-dropout', action='store_true',
+                        help='Train on view 0 plus a random subset of the other views')
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--min-lr', type=float, default=3e-6)
     parser.add_argument('--dino-lr', type=float, default=1e-6)
@@ -204,8 +252,13 @@ def main():
         parser.error('Use resume OR init-checkpoint')
     if args.no_checkpoints and (args.resume or args.max_seconds):
         parser.error('Timed/resumable runs require checkpoints')
-    if min(args.batch_size, args.micro_batch_size, args.mv_layers, args.d_model) < 1:
-        parser.error('Batch sizes and model dimensions must be positive')
+    if min(args.batch_size, args.micro_batch_size, args.d_model, args.obj_layers, args.cam_layers) < 1 \
+            or args.mv_layers < 0:
+        parser.error('Batch sizes and model dimensions must be positive (multiview layers may be 0)')
+    if args.features and args.dino_unfreeze_blocks:
+        parser.error('Cached features imply a frozen backbone')
+    if args.features and args.backbone != 'dinov2_small':
+        parser.error('Cached features are DINOv2 ViT-S/14 tokens')
     if args.max_seconds is not None and args.max_seconds <= 0:
         parser.error('max-seconds must be positive')
     if args.save_seconds <= 0 or args.warmup_steps < 0:
@@ -243,14 +296,20 @@ def main():
             do_center_crop=False, return_tensors='pt',
         )['pixel_values'][0]
 
-    full_train_dataset = SceneDataset(args.dataset, split='train', transform=transform)
+    if args.features:
+        def make_dataset(split):
+            return FeatureSceneDataset(args.features, split, args.dino_layers, dataset_root=args.dataset)
+    else:
+        def make_dataset(split):
+            return SceneDataset(args.dataset, split=split, transform=transform)
+    full_train_dataset = make_dataset('train')
     train_dataset = full_train_dataset
     if args.train_scenes is not None:
         if args.train_scenes > len(full_train_dataset):
             parser.error(f'train-scenes exceeds the {len(full_train_dataset)} available scenes')
         # Scene paths are sorted, so smaller subsets are nested in larger ones.
         train_dataset = Subset(full_train_dataset, range(args.train_scenes))
-    val_dataset = SceneDataset(args.dataset, split='val', transform=transform)
+    val_dataset = make_dataset('val')
 
     if not len(train_dataset) or not len(val_dataset):
         raise ValueError('The train and val splits must both contain at least one scene')
@@ -258,7 +317,7 @@ def main():
     train_loader = DataLoader(
         train_dataset, batch_size=args.micro_batch_size, shuffle=True,
         generator=torch.Generator(),
-        collate_fn=collate_scenes, num_workers=4,
+        collate_fn=collate_scenes, num_workers=0 if args.features else 4,  # memmap reads are cheap
     )
     val_loader = DataLoader(val_dataset, batch_size=1, collate_fn=collate_scenes, generator=torch.Generator().manual_seed(args.seed))
     validation_loaders = {'val': val_loader}
@@ -282,9 +341,15 @@ def main():
     logger.handlers.clear()
     logger.addHandler(logging.StreamHandler())
     logger.addHandler(logging.FileHandler(run_dir / 'train.log', encoding='utf-8'))
-    model_config = SceneModelConfig(n_classes=args.n_classes, d_model=args.d_model,
-                                    dino_unfreeze_blocks=args.dino_unfreeze_blocks)
-    model_config.multiview.n_layers = args.mv_layers
+    model_config = SceneModelConfig(
+        n_classes=args.n_classes, d_model=args.d_model, dino_unfreeze_blocks=args.dino_unfreeze_blocks,
+        backbone='precomputed' if args.features else args.backbone,
+        feature_dim=384 * len(args.dino_layers) if args.features else 384,
+        multiview=MultiViewConfig(n_layers=args.mv_layers, attention=args.mv_attention,
+                                  camera_embedding=not args.no_camera_embedding),
+        object_decoder=ObjectDecoderConfig(n_layers=args.obj_layers),
+        camera_decoder=CameraDecoderConfig(n_layers=args.cam_layers),
+    )
     for split in audit['splits'].values():
         if {int(v) for v in split['view_counts']} != {model_config.multiview.n_cameras}:
             parser.error('Actual view counts do not match model configuration')
@@ -314,7 +379,12 @@ def main():
         },
         'checkpoint_selection_split': 'val',
         'checkpoint_selection_metric': 'objects_total' if args.select_on == 'objects' else 'total',
+        # Only normalizes (no resize/crop): ImageNet mean/std, shared by DINOv2 and DINOv3.
         'processor': 'facebook/dinov2-small',
+        'backbone': args.backbone,
+        'features': None if not args.features else {
+            'path': str(args.features.resolve()), 'layers': args.dino_layers,
+            'meta': json.loads((args.features / 'meta.json').read_text())},
         'optimizer': {'name': 'AdamW', 'lr': lr_max},
         'scheduler': {
             'name': 'SequentialLR (LinearLR + CosineAnnealingLR)',
@@ -350,7 +420,7 @@ def main():
         raise ValueError(f'Trainable parameter budget exceeded: {trainable}')
     run_config['parameters'] = {'trainable': trainable,
         'total': sum(p.numel() for p in model.parameters()),
-        'dino_trainable': sum(p.numel() for p in model.visual_encoder.dino.parameters() if p.requires_grad)}
+        'dino_trainable': sum(p.numel() for p in dino_parameters(model) if p.requires_grad)}
     run_config['environment'] = dict(torch=str(torch.__version__), python=platform.python_version(),
         gpu=torch.cuda.get_device_name() if device.type == 'cuda' else None,
         git_revision=subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip())
@@ -358,8 +428,8 @@ def main():
     # Compile in place so checkpoints retain the original state_dict keys.
     if not args.no_compile:
         model.compile()
-    scene_loss = SceneLoss().to(device)
-    dino_params = [p for p in model.visual_encoder.dino.parameters() if p.requires_grad]
+    scene_loss = SceneLoss(rotation_loss=args.rotation_loss).to(device)
+    dino_params = [p for p in dino_parameters(model) if p.requires_grad]
     dino_ids = {id(p) for p in dino_params}
     groups = [{'params': [p for p in model.parameters() if p.requires_grad and id(p) not in dino_ids],
                'lr': lr_max}]
@@ -381,6 +451,9 @@ def main():
         'no_object_weight': scene_loss.no_object_weight,
         'class_cost': scene_loss.matcher.class_cost,
         'position_cost': scene_loss.matcher.position_cost,
+        'rotation_loss': scene_loss.rotation_loss,
+        'aux_loss': args.aux_loss,
+        'view_dropout': args.view_dropout,
     }
     config_path = run_dir / 'config.json'
     if not args.resume:
@@ -405,7 +478,8 @@ def main():
             if old_config[key] != run_config[key]:
                 raise ValueError(f'Resume configuration mismatch: {key}')
         for key in ('epochs', 'max_steps', 'train_scenes', 'select_on', 'seed', 'lr', 'min_lr',
-                    'dino_lr', 'warmup_steps', 'eval_every'):
+                    'dino_lr', 'warmup_steps', 'eval_every', 'rotation_loss', 'aux_loss', 'view_dropout',
+                    'dino_layers'):
             if old_config['arguments'].get(key) != run_config['arguments'].get(key):
                 raise ValueError(f'Resume argument mismatch: {key}')
         model.load_state_dict(checkpoint['model_state_dict'])
@@ -452,9 +526,18 @@ def main():
             cycle_start = (batch_idx // accumulation) * accumulation
             cycle_scenes = min(args.batch_size, len(train_dataset) - cycle_start * args.micro_batch_size)
             batch_scenes = len(batch['targets'])
-            pred = predict(model, batch['images'], device)
-            losses = scene_loss(pred, batch['targets'])
-            (losses['total'] * batch_scenes / cycle_scenes).backward()
+            images, targets, view_ids = batch['images'], batch['targets'], None
+            if args.view_dropout:
+                images, view_ids, targets = drop_views(images, targets)
+            pred = predict(model, images, device, view_ids, aux=args.aux_loss)
+            if view_ids is not None:
+                pred = select_cameras(pred, view_ids)
+            losses = scene_loss(pred, targets)
+            objective = losses['total']
+            for aux in pred.get('aux_objects', []):
+                aux_losses = scene_loss({'objects': aux, 'cameras': pred['cameras']}, targets)
+                objective = objective + objects_total(aux_losses, scene_loss.weights)
+            (objective * batch_scenes / cycle_scenes).backward()
             accumulated_scenes += batch_scenes
             for name, value in losses.items():
                 metrics_accum[name] = metrics_accum.get(name, 0.0) + value.detach().item() * batch_scenes

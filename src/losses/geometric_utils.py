@@ -86,6 +86,47 @@ def object_rotation_angle(predicted, target, classes):
     return torch.acos(cosine.clamp(-1, 1)).mean()
 
 
+def _angle(sine, cosine):
+    """Differentiable angle in [0, pi]; avoids acos's infinite slope near 0 and pi."""
+    return torch.atan2(sine, cosine)
+
+
+def _relative_angle(relative):
+    """Geodesic angle of rotation matrices (..., 3, 3): atan2(|axis| sin, cos)."""
+    cosine = (relative.diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2
+    skew = torch.stack((relative[..., 2, 1] - relative[..., 1, 2],
+                        relative[..., 0, 2] - relative[..., 2, 0],
+                        relative[..., 1, 0] - relative[..., 0, 1]), dim=-1)
+    # The small floor keeps the norm differentiable at an exact match.
+    sine = (skew.square().sum(-1) + 1e-12).sqrt() / 2
+    return _angle(sine, cosine)
+
+
+def geodesic_angle(predicted, target):
+    """Per-rotation geodesic angle in radians, differentiable everywhere."""
+    return _relative_angle(predicted.transpose(-1, -2) @ target)
+
+
+def object_rotation_geodesic_loss(predicted, target, classes):
+    """Geodesic counterpart of object_rotation_loss, in radians.
+
+    Cubes take the smallest angle over their 24 symmetries, cylinders the
+    angle between unoriented axes, spheres contribute zero (still averaged in).
+    """
+    symmetries = _CUBE_SYMMETRIES.to(device=target.device, dtype=target.dtype)
+    cube = _relative_angle(
+        predicted.unsqueeze(-3).transpose(-1, -2) @ (target.unsqueeze(-3) @ symmetries)
+    ).min(dim=-1).values
+    losses = geodesic_angle(predicted, target)
+    losses = torch.where(classes == 0, cube, losses)
+    a, b = predicted[..., :, 2], target[..., :, 2]
+    cylinder = _angle((torch.cross(a, b, dim=-1).square().sum(-1) + 1e-12).sqrt(),
+                      (a * b).sum(-1).abs())
+    losses = torch.where(classes == 2, cylinder, losses)
+    losses = torch.where(classes == 1, losses * 0, losses)
+    return losses.mean()
+
+
 def geodesic_rotation_loss(predicted, target):
     """Return the mean relative rotation angle in radians."""
     relative = predicted.transpose(-1, -2) @ target
