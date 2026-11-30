@@ -8,6 +8,8 @@
 4. A tiny model overfits a fixed batch (the answer is learnable from the text).
 5. train_mdetr runs end to end on a synthetic dataset with a tiny BERT,
    then resumes after interruptions (needs DINOv2-small in the Hugging Face cache).
+6. --features (cached DINO tokens) trains exactly like images up to bf16 rounding;
+   --vision single and --vision none run end to end.
 """
 import json
 import subprocess
@@ -110,6 +112,53 @@ def check_training_script():
         assert (tmp / 'pieces/final_eval.json').exists() and not (tmp / 'pieces/last.pt').exists()
         print(f"training script ok: 6 steps straight and in {sessions} sessions; "
               f"best step {final['best']['step']}")
+        check_features_and_vision(tmp, common, project)
+
+
+def write_feature_cache(data, out):
+    """The format of scripts/extract_dino_features.py (layer 12 only), from the real DINOv2."""
+    from src.train_mdetr import FrozenEncoders, SceneImages, scene_dirs
+    dino = FrozenEncoders.__new__(FrozenEncoders)
+    torch.nn.Module.__init__(dino)
+    from transformers import AutoModel
+    dino.dino = AutoModel.from_pretrained('facebook/dinov2-small').eval()
+    dino.cached, dino.vision = False, 'all'
+    out.mkdir()
+    splits = {}
+    for split in ('train', 'val'):
+        paths = scene_dirs(data, split)
+        images = torch.stack([SceneImages(paths)[i][1] for i in range(len(paths))])
+        tokens = dino.patches(images).to(torch.bfloat16)
+        array = np.memmap(out / f'{split}_layer12.bin', dtype=np.uint16, mode='w+', shape=tuple(tokens.shape))
+        array[:] = tokens.view(torch.uint16).numpy()
+        array.flush()
+        torch.save({'scenes': [p.name for p in paths], 'targets': [None] * len(paths)}, out / f'{split}_targets.pt')
+        (out / f'{split}.done').write_text('ok')
+        splits[split] = {'scenes': len(paths), 'shape': list(tokens.shape)}
+    (out / 'meta.json').write_text(json.dumps({'layers': [12], 'dataset': str(data), 'splits': splits}))
+
+
+def first_loss(run):
+    return next(json.loads(l)['loss'] for l in (run / 'metrics.jsonl').read_text().splitlines() if 'loss' in l)
+
+
+def check_features_and_vision(tmp, common, project):
+    write_feature_cache(tmp / 'data', tmp / 'features')
+    one_epoch = [a if a != '3' else '1' for a in common]  # --epochs 1
+    def run(name, *extra):
+        result = subprocess.run(one_epoch + ['--out-dir', str(tmp / name), *extra], cwd=project,
+                                capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr[-3000:]
+        return tmp / name
+    images = run('images')
+    cached = run('cached', '--features', str(tmp / 'features'))
+    gap = abs(first_loss(images) - first_loss(cached))
+    assert gap < 1e-2, f'cached features train differently: loss gap {gap}'
+    for vision in ('single', 'none'):
+        out = run(f'vision_{vision}', '--features', str(tmp / 'features'), '--vision', vision)
+        assert 'multiview/True' in json.loads((out / 'final_eval.json').read_text())['val_select']['argmax'] \
+            or 'multiview/None' in json.loads((out / 'final_eval.json').read_text())['val_select']['argmax']
+    print(f'features ok: same first loss as images (gap {gap:.1e}); --vision single/none run end to end')
 
 
 if __name__ == '__main__':

@@ -94,15 +94,17 @@ class MDETR(nn.Module):
     def embed_image(self, patches):
         """(S, V, P, visual_dim) frozen patch tokens of S scenes -> (S, V*P, d_model)."""
         S, V, P, _ = patches.shape
-        if V != self.config.n_views or P > self.config.patches_per_view:
-            raise ValueError(f'expected {self.config.n_views} views of at most '
+        if V > self.config.n_views or P > self.config.patches_per_view:
+            raise ValueError(f'expected at most {self.config.n_views} views of at most '
                              f'{self.config.patches_per_view} patches, got {V} x {P}')
+        if V == 0:  # blind control: no image token at all
+            return patches.new_zeros(S, 0, self.config.d_model)
         device = patches.device
         x = self.visual_proj(patches)
         x = x + self.view_emb(torch.arange(V, device=device))[None, :, None]
         x = x + self.patch_emb(torch.arange(P, device=device))[None, None]
         x = x + self.modality_emb.weight[0]
-        return x.reshape(S, V * P, -1)
+        return x.reshape(S, V * P, self.config.d_model)
 
     def forward(self, patches, text, text_mask, scene_index=None):
         """Answer logits (N, n_answers) for N questions.

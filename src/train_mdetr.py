@@ -2,11 +2,15 @@
 
 Frozen inputs, computed on the fly at every step:
   - DINOv2 ViT-S/14 patch tokens of the 8 views (8 x 256 tokens of 384), once
-    per scene and shared by all its questions;
+    per scene and shared by all its questions; with `--features`, read from the
+    cache of scripts/extract_dino_features.py instead (same tokens, no images);
   - BERT (src/train_bert.py) embeddings of the question tokens.
 Only the fusion encoder, the decoder and the answer classifier are trained,
 with a cross-entropy over the global answer vocabulary (answers of the
 training questions).
+
+`--vision single` keeps only view 0 and `--vision none` drops the image (blind,
+question-only control). Accuracies are also split by `requires_multiview`.
 
 A batch holds `--scenes-per-batch` scenes and all their questions (16 each).
 Evaluation reports two accuracies on the two validation halves (the first
@@ -58,7 +62,8 @@ def scene_dirs(root, split):
 def accuracy_table(records, predictions):
     groups = defaultdict(lambda: [0, 0])
     for r, p in zip(records, predictions):
-        for key in ('all', f"family/{r['family']}", f"template/{r['template']}"):
+        for key in ('all', f"family/{r['family']}", f"template/{r['template']}",
+                    f"multiview/{r['requires_multiview']}"):
             groups[key][0] += p == r['answer']
             groups[key][1] += 1
     return {k: {'accuracy': c / n, 'n': n} for k, (c, n) in sorted(groups.items())}
@@ -85,6 +90,7 @@ def load_scenes(root, split, tokenizer, max_scenes=None):
         for q in data['questions']:
             records.append({'id': q['id'], 'scene': scene, 'family': q['family'],
                             'template': q['template'], 'question': q['question'],
+                            'requires_multiview': q.get('requires_multiview'),
                             'answer': q['answer'], 'tokens': tokenizer.encode(q['question'])})
     return paths, records
 
@@ -109,6 +115,24 @@ class SceneImages(torch.utils.data.Dataset):
         return index, torch.stack(views)
 
 
+class SceneFeatures(torch.utils.data.Dataset):
+    """Cached DINO tokens of one scene: (V, P, 384) bf16, for the same scene list as `paths`."""
+
+    def __init__(self, features, split, layer, paths):
+        from src.dataset.feature_dataset import FeatureSceneDataset
+        self.cache = FeatureSceneDataset(features, split, [layer])
+        names = [p.name for p in paths]
+        if self.cache.scene_names[:len(names)] != names:
+            raise ValueError(f'Cached {split} scenes in {features} do not match the dataset scenes')
+        self.n = len(names)
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, index):
+        return index, self.cache.tokens(index)
+
+
 def collate(samples):
     return [i for i, _ in samples], torch.stack([x for _, x in samples])
 
@@ -116,10 +140,13 @@ def collate(samples):
 class FrozenEncoders(torch.nn.Module):
     """DINOv2 patch tokens and BERT token embeddings, without gradients."""
 
-    def __init__(self, bert_checkpoint):
+    def __init__(self, bert_checkpoint, cached=False, vision='all'):
         super().__init__()
-        from transformers import AutoModel
-        self.dino = AutoModel.from_pretrained('facebook/dinov2-small').eval().requires_grad_(False)
+        self.cached, self.vision = cached, vision
+        self.dino = None
+        if not cached and vision != 'none':
+            from transformers import AutoModel
+            self.dino = AutoModel.from_pretrained('facebook/dinov2-small').eval().requires_grad_(False)
         self.bert = BERT.from_checkpoint(bert_checkpoint).requires_grad_(False)
 
     def train(self, mode=True):
@@ -127,7 +154,14 @@ class FrozenEncoders(torch.nn.Module):
 
     @torch.no_grad()
     def patches(self, images):
+        """(S, V, P, 384) patch tokens from images (S, V, 3, H, W) or cached tokens (S, V, P, 384)."""
+        keep = {'all': images.shape[1], 'single': 1, 'none': 0}[self.vision]
+        images = images[:, :keep]
+        if self.cached:
+            return images.float()  # bf16 on disk; autocast brings it back to bf16 on GPU
         S, V = images.shape[:2]
+        if V == 0:
+            return images.new_zeros(S, 0, 0, 384)
         tokens = self.dino(pixel_values=images.flatten(0, 1)).last_hidden_state[:, 1:]  # drop CLS
         return tokens.reshape(S, V, tokens.shape[1], tokens.shape[2])
 
@@ -193,6 +227,11 @@ def main():
     parser.add_argument('--dataset', type=Path, required=True)
     parser.add_argument('--bert-checkpoint', type=Path, required=True)
     parser.add_argument('--out-dir', type=Path, required=True)
+    parser.add_argument('--features', type=Path,
+                        help='Cached DINO tokens (scripts/extract_dino_features.py) instead of images')
+    parser.add_argument('--dino-layer', type=int, default=12, help='Cached layer to use with --features')
+    parser.add_argument('--vision', choices=('all', 'single', 'none'), default='all',
+                        help='All 8 views, view 0 only, or no image (blind control)')
     parser.add_argument('--train-scenes', type=int, help='Use only the first N training scenes')
     parser.add_argument('--max-val-scenes', type=int, help='Debug: fewer validation scenes')
     parser.add_argument('--epochs', type=int, default=10)
@@ -250,11 +289,19 @@ def main():
     for r in val:
         val_by_scene[r['scene']].append(r)
 
-    encoders = FrozenEncoders(args.bert_checkpoint).to(device)
+    if args.features is None and args.dino_layer != 12:
+        parser.error('--dino-layer needs --features (the on-the-fly path uses the last layer)')
+    encoders = FrozenEncoders(args.bert_checkpoint, args.features is not None, args.vision).to(device)
     config = MDETRConfig(answers=answers, d_model=args.d_model, n_head=args.n_head,
                          n_encoder_layers=args.encoder_layers, n_decoder_layers=args.decoder_layers,
                          n_object_queries=args.object_queries, dropout=args.dropout,
-                         visual_dim=encoders.dino.config.hidden_size, text_dim=encoders.bert.config.n_embd)
+                         visual_dim=384, text_dim=encoders.bert.config.n_embd)
+
+    def scenes_dataset(paths, split):
+        if args.features is not None:
+            return SceneFeatures(args.features, split, args.dino_layer, paths)
+        return SceneImages(paths)
+    torch.manual_seed(args.seed)  # same initialization whether or not DINO was loaded first
     model = MDETR(config).to(device)
     model.train()
     decay = [p for p in model.parameters() if p.dim() >= 2]
@@ -283,7 +330,7 @@ def main():
         }, indent=2) + '\n')
         (out / 'prior_baseline.json').write_text(json.dumps(prior_baseline(train, halves), indent=2))
 
-    val_loader = torch.utils.data.DataLoader(SceneImages(val_paths), batch_size=8, num_workers=args.workers,
+    val_loader = torch.utils.data.DataLoader(scenes_dataset(val_paths, 'val'), batch_size=8, num_workers=args.workers,
                                              collate_fn=collate)
 
     def checkpoint_payload():
@@ -316,6 +363,7 @@ def main():
             atomic_save(checkpoint_payload(), best_path)
         return predictions
 
+    train_scenes = scenes_dataset(train_paths, 'train')
     last_save = time.monotonic()
     loss_sum, correct, seen, tick = 0.0, 0, 0, time.monotonic()
     while step < total_steps:
@@ -323,7 +371,7 @@ def main():
         order = torch.randperm(len(train_paths), generator=torch.Generator().manual_seed(args.seed + epoch))
         order = order[:steps_per_epoch * args.scenes_per_batch].tolist()
         loader = torch.utils.data.DataLoader(
-            torch.utils.data.Subset(SceneImages(train_paths), order[position * args.scenes_per_batch:]),
+            torch.utils.data.Subset(train_scenes, order[position * args.scenes_per_batch:]),
             batch_size=args.scenes_per_batch, num_workers=args.workers, collate_fn=collate,
             pin_memory=device.type == 'cuda', persistent_workers=False)
         for scenes, images in loader:
