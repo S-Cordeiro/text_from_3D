@@ -1,4 +1,3 @@
-from .config import GPTConfig
-from .model import GPT
+from .bert import BERT, BertConfig
 
-__all__ = ['GPT', 'GPTConfig']
+__all__ = ['BERT', 'BertConfig']

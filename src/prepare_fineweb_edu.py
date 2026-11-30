@@ -1,11 +1,15 @@
 """Download a bounded FineWeb-Edu sample and write GPT-2 uint16 token shards.
 
-Only one Parquet file and a bounded batch of documents are processed at a time.
+Only one Parquet file and a bounded batch of documents are processed at a time;
+each Parquet file is deleted once tokenized, to stay within small disk quotas.
 Validation uses separate documents, before the training documents.
+--skip-documents extends an earlier preparation: it skips the documents that
+preparation consumed (its manifest "documents" count), usually with --val-tokens 0.
 """
 import argparse
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -56,8 +60,10 @@ def main():
     parser.add_argument('--shard-size', type=int, default=100_000_000)
     parser.add_argument('--threads', type=int, default=8)
     parser.add_argument('--revision', default='main')
+    parser.add_argument('--skip-documents', type=int, default=0,
+                        help='Skip the first documents of sample-10BT (an earlier preparation)')
     args = parser.parse_args()
-    if min(args.train_tokens, args.val_tokens, args.shard_size, args.threads) <= 0:
+    if min(args.train_tokens, args.shard_size, args.threads) <= 0 or min(args.val_tokens, args.skip_documents) < 0:
         parser.error('Token counts, shard size and thread count must be positive')
     args.output_dir.mkdir(parents=True, exist_ok=True)
     # Exclusive creation prevents concurrent runs or overwriting an existing dataset.
@@ -85,7 +91,7 @@ def main():
                     train_target=args.train_tokens, val_target=args.val_tokens,
                     split_policy='First documents for validation; subsequent documents for training. '
                                  'Discard the remainder of the last validation document.',
-                    files=[], documents=0, status='running')
+                    skipped_documents=args.skip_documents, files=[], documents=0, status='running')
 
     def save_manifest():
         manifest.update(train_tokens=train.total, val_tokens=val.total,
@@ -96,13 +102,27 @@ def main():
         temp.replace(args.output_dir / 'manifest.json')
 
     save_manifest()
+    skip = args.skip_documents
+    download_dir = args.output_dir / 'download'
     for filename in files:
         print(f'Downloading {filename} at {revision}', flush=True)
-        path = hf_hub_download(repo, filename, repo_type='dataset', revision=revision)
-        manifest['files'].append(filename)
+        path = Path(hf_hub_download(repo, filename, repo_type='dataset', revision=revision,
+                                    local_dir=download_dir))
         parquet = pq.ParquetFile(path)
+        if skip >= parquet.metadata.num_rows:
+            skip -= parquet.metadata.num_rows
+            parquet.close()
+            path.unlink()
+            print(f'Skipped all of {filename}', flush=True)
+            continue
+        manifest['files'].append(filename)
         for batch in parquet.iter_batches(batch_size=256, columns=['text']):
-            token_lists = enc.encode_ordinary_batch(batch.column(0).to_pylist(), num_threads=args.threads)
+            texts = batch.column(0).to_pylist()
+            if skip >= len(texts):
+                skip -= len(texts)
+                continue
+            texts, skip = texts[skip:], 0
+            token_lists = enc.encode_ordinary_batch(texts, num_threads=args.threads)
             for tokens in token_lists:
                 writer = val if val.total < val.target else train
                 writer.append(tokens + [enc.eot_token])
@@ -113,6 +133,7 @@ def main():
             if train.total == train.target:
                 break
         parquet.close()
+        path.unlink()
         if train.total == train.target:
             break
     if train.total != train.target or val.total != val.target:
@@ -126,6 +147,7 @@ def main():
             raise RuntimeError(f'Invalid shard: {shard}')
     manifest['status'] = 'complete'
     save_manifest()
+    shutil.rmtree(download_dir, ignore_errors=True)
     lock.unlink()
     print(f'COMPLETE: {train.total:,} training + {val.total:,} validation tokens', flush=True)
 
