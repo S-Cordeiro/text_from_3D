@@ -13,10 +13,19 @@ Writes in CAMPAIGN:
 import csv
 import json
 import math
+import os
 from pathlib import Path
 import sys
 
-SETTINGS = ('d_model', 'mv_layers', 'unfreeze', 'train_scenes', 'max_steps', 'lr', 'dino_lr')
+SETTINGS = ('d_model', 'mv_layers', 'unfreeze', 'train_scenes', 'max_steps', 'lr', 'dino_lr', 'seed', 'group')
+# Flattened from ablation_probes.json (feature campaigns): column -> path.
+PROBES = {
+    **{f'views{k}_{metric}': ('views', k, 'mean' if k != '8' else None, metric)
+       for k in ('1', '2', '4', '8')
+       for metric in ('object_position_error_mean', 'cube_rotation_deg_mean', 'count_accuracy')},
+    **{f'permuted_{metric}': ('permutation', 'mean', metric)
+       for metric in ('object_position_error_mean', 'cube_rotation_deg_mean', 'camera_rotation_deg_mean')},
+}
 LOSSES = ('total', 'objects_total', 'object_class', 'object_position', 'object_rotation',
           'camera_position', 'camera_rotation', 'matching_accuracy')
 # Flattened from best_validation_metrics.json: column name -> path in the JSON.
@@ -45,18 +54,26 @@ def lookup(data, path):
     for key in path:
         if data is None:
             return None
-        data = data.get(key)
+        if key is not None:
+            data = data.get(key)
     return data
+
+
+def atomic_path(path):
+    """Temporary sibling unique per process: nodes of a campaign may summarize at the same time."""
+    return Path(path).with_name(f'.{Path(path).name}.{os.uname().nodename}.{os.getpid()}')
 
 
 def write_csv(path, rows):
     if not rows:
         return
     fields = list(dict.fromkeys(key for row in rows for key in row))
-    with Path(path).open('w', newline='') as file:
+    temporary = atomic_path(path)
+    with temporary.open('w', newline='') as file:
         writer = csv.DictWriter(file, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
+    temporary.replace(path)
 
 
 def curve_rows(name, records, eval_every):
@@ -117,9 +134,18 @@ def summarize(campaign):
         readable = json.loads(readable_path.read_text()) if readable_path.exists() else None
         for column, path in READABLE.items():
             row[column] = lookup(readable, path)
+        row['extra_args'] = ' '.join(experiment.get('extra_args', []))
+        row['failed'] = (root / 'failed.json').exists()
+        probes_path = root / 'ablation_probes.json'
+        if probes_path.exists():
+            probes = json.loads(probes_path.read_text())
+            for column, path in PROBES.items():
+                row[column] = lookup(probes, path)
         rows.append(row)
         curves += curve_rows(experiment['name'], records, experiment.get('eval_every', 300))
-    (campaign / 'summary.json').write_text(json.dumps(rows, indent=2) + '\n')
+    temporary = atomic_path(campaign / 'summary.json')
+    temporary.write_text(json.dumps(rows, indent=2) + '\n')
+    temporary.replace(campaign / 'summary.json')
     write_csv(campaign / 'summary.csv', rows)
     write_csv(campaign / 'curves.csv', curves)
     print(json.dumps(rows, indent=2))

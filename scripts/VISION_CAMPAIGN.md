@@ -6,20 +6,17 @@ avec les empreintes du code et soumet un job Slurm exclusif sur Bentley.
 
 Ordre prévu :
 
-1. Reprendre le LLM existant, avec son code figé et ses états modèle, optimiseur,
-   scaler, RNG et lecteur de tokens. Conserver sa cible de 58 629 étapes et son
-   scheduler. La rétention passe à deux checkpoints récents, plus les logs.
-2. Auditer tous les labels train/val de `data/random_8_views` : comptes réels,
+1. Auditer tous les labels train/val de `data/random_8_views` : comptes réels,
    nombre d'objets, vues, résolutions, présence des images et empreintes des
    ground truths. Signaler les anciennes configurations incompatibles sans
    réécrire les résultats historiques.
-3. Entraîner trois modèles depuis zéro, chacun pendant 80 époques : référence
+2. Entraîner trois modèles depuis zéro, chacun pendant 80 époques : référence
    256/4, profondeur 256/6 et largeur 384/4. Trois classes et cinq object queries.
-4. Depuis le **même meilleur checkpoint de la référence**, entraîner trois branches
+3. Depuis le **même meilleur checkpoint de la référence**, entraîner trois branches
    pendant 10 époques : contrôle gelé, dernier bloc DINO dégelé, deux derniers
    blocs dégelés. LR module vision 2e-5 et DINO 1e-6. La normalisation finale
    de DINO est entraînée avec ses derniers blocs. DINO reste en mode évaluation.
-5. Exporter pour chaque meilleur checkpoint les prédictions, cibles, associations
+4. Exporter pour chaque meilleur checkpoint les prédictions, cibles, associations
    hongroises et métriques de chacune des 500 scènes de validation. Générer les
    résumés JSON et CSV.
 
@@ -38,8 +35,8 @@ le prochain job avec une dépendance `afterok`. Les exécutions sont limitées �
 Une erreur arrête la chaîne. Le plafond de 32 allocations (au plus 64 h réservées)
 évite une resoumission infinie ; aucun job n'est soumis après achèvement.
 
-Fichiers conservés : `manifest.json`, `dataset_audit.json`, `llm_status.json`,
-`jobs.jsonl`, logs Slurm/LLM, environnement pip, télémétrie GPU toutes les 30 s,
+Fichiers conservés : `manifest.json`, `dataset_audit.json`,
+`jobs.jsonl`, logs Slurm, environnement pip, télémétrie GPU toutes les 30 s,
 puis pour chaque essai `config.json`, `metrics.jsonl`, `status.json`, `train.log`,
 `best.pt`, `last.pt`, `best_validation_predictions.jsonl.gz`.
 Les métriques incluent les erreurs objets/caméras, la validation par nombre
@@ -62,11 +59,45 @@ Après entraînement, le résumé peut être régénéré sans GPU :
 .venv/bin/python scripts/summarize_vision_campaign.py CAMPAIGN
 ```
 
+## Plusieurs machines (depuis le 30 novembre 2026)
+
+Les autres nœuds de `SallesInfo` (lada, rolls, porsche…) ont le même GPU que
+Bentley (RTX 4000 Ada 20 Go, 28 CPU) et voient le même home NFS ; seul `/Data` est
+local. Slurm n'y déclare aucun GPU (`Gres=(null)`) : `--exclusive` réserve donc
+toute la machine. Les heures autorisées s'appliquent à **toutes** ces machines.
+
+1. Installer le venv (copie de celui de Bentley, CPU seulement, possible à toute
+   heure) ; refuse une machine avec moins de 80 Go libres sur `/Data` :
+
+   ```bash
+   scripts/setup_campaign_nodes.sh lada rolls porsche   # depuis le portable
+   ```
+
+2. Créer la campagne avec `--nodes` : les essais sont répartis à tour de rôle dans
+   l'ordre de priorité (un essai `initialize_from` suit la machine de son parent),
+   et chaque machine a sa propre chaîne de jobs (`jobs_<nœud>.jsonl`,
+   `--nodelist=<nœud>`) :
+
+   ```bash
+   python scripts/submit_vision_campaign.py CAMPAIGN --project ~/text_from_3D \
+       --dataset ~/text_from_3D/data/occlusion_questions --plan vision_ablations \
+       --nodes bentley,lada,rolls
+   ```
+
+Chaque machine extrait ses propres features DINO dans son `/Data` (~52 Go) lors de
+sa première allocation. La première machine de `--nodes` écrit l'audit et les
+baselines triviales ; les autres attendent l'audit. Chaque machine écrit
+`status_<nœud>.json` à la fin de sa part ; la dernière écrit `status.json` et le
+résumé complet. Une chaîne arrêtée se relance avec
+`submit_vision_campaign.py CAMPAIGN --continue-campaign --node <nœud>`. Logs par
+machine : `analysis_<nœud>.log`, `summary_<nœud>.log`, `features_<nœud>.log`,
+`active_experiment_<nœud>.json`, `environment_<nœud>.txt`. Une campagne lancée sans
+`--nodes` reste sur Bentley avec `jobs.jsonl`, comme avant.
+
 ## Campagne « data_scaling » (plan par défaut depuis le 8 novembre 2026)
 
 `submit_vision_campaign.py --plan data_scaling` (défaut ; `--plan ablation` rejoue
-la campagne du 6 novembre). L'option `--language-run` est désormais facultative :
-sans elle, aucune étape LLM.
+la campagne du 6 novembre).
 
 | Essai | Architecture | Scènes d'entraînement |
 | --- | --- | --- |
@@ -93,4 +124,26 @@ Commande de soumission (sur Bentley, après copie du code dans `CAMPAIGN/code/`)
 
 ```bash
 .venv/bin/python scripts/submit_vision_campaign.py CAMPAIGN --project . --dataset data/occlusion_questions
+```
+
+## Campagne « dinov3_data_scaling » (15 novembre 2026)
+
+`--plan dinov3_data_scaling` rejoue les quatre essais de `data_scaling` avec les mêmes
+hyperparamètres, les mêmes données et la même seed. Seul le backbone gelé change :
+DINOv3 ViT-S/16 (`--backbone dinov3_small`, poids
+`timm/vit_small_patch16_dinov3.lvd1689m`, conversion timm officielle et non protégée
+des poids Meta LVD-1689M) remplace DINOv2 ViT-S/14. Il faut `timm` (installé avec
+`pip install --no-deps timm==1.0.22` pour ne pas toucher à torch).
+
+Différence à garder en tête : avec des vues de 224 px, DINOv3 produit 14×14 = 196
+tokens de patch par vue, contre 16×16 = 256 pour DINOv2 (patchs de 16 px au lieu de 14).
+Le CLS et les 4 registres sont retirés. La normalisation (moyenne/écart-type ImageNet)
+est identique. Le nombre de paramètres entraînables est le même (6,49 M pour 256/4).
+
+Lancée dans `runs/vision_campaign_dinov3_data_scaling_20261115` :
+
+```bash
+C=runs/vision_campaign_dinov3_data_scaling_20261115
+.venv/bin/python $C/code/scripts/submit_vision_campaign.py $C --project . \
+    --dataset data/occlusion_questions --plan dinov3_data_scaling
 ```
