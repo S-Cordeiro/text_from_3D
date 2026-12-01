@@ -41,7 +41,8 @@ def visibility(scene_path, n_views):
         for entry in camera.get('visibility', []):
             if entry['object'] in ids:
                 i = ids.index(entry['object'])
-                fraction[v, i] = entry['visible_fraction']
+                # None: out of frame (nothing to occlude), so not visible in that view.
+                fraction[v, i] = entry['visible_fraction'] or 0.0
                 unoccluded[v, i] = entry['unoccluded_pixels']
     return fraction, unoccluded
 

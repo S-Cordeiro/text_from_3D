@@ -1,5 +1,6 @@
 """Submit bounded 2h night allocations, continuing only after a clean pause."""
 import argparse
+import copy
 from datetime import timedelta
 import hashlib
 import json
@@ -122,15 +123,71 @@ def timing_plan():
     return experiments, protocol
 
 
+def multiview_variants_plan():
+    """Night of 2026-12-01: does the model need several views on each dataset variant?
+
+    Same runs on every dataset (one campaign per dataset), listed by priority. Reference:
+    a small multi-view encoder (2 blocks), layer 12, Frobenius rotation loss, 8 views.
+    view_dropout: view 0 plus a random subset of the others at every step; its probes give
+    the error with 1, 2, 4 and 8 views. The _filtered runs also drop from the targets the
+    objects with fewer than 100 visible pixels in every kept view.
+    """
+    common = dict(d_model=256, mv_layers=2, unfreeze=0, lr=1e-4, min_lr=3e-6, dino_lr=1e-6, warmup=750,
+                  max_steps=50_000, eval_every=2000, select_on='objects', micro_batch=16, seed=1337)
+    # Eight object queries on every dataset (variants with partial coverage have up to 7 objects),
+    # so the runs only differ by their data.
+    queries = ['--n-objects', '8']
+    dropout = ['--view-dropout']
+    filtered = dropout + ['--view-dropout-min-pixels', '100']
+
+    def run(name, group, extra_args=(), **overrides):
+        return dict(common, name=name, group=group, extra_args=queries + list(extra_args), **overrides)
+
+    experiments = [
+        run('view_dropout_mv2', '1_views', dropout),
+        run('base_mv2', '0_reference'),
+        run('base_mv0', '2_fusion', mv_layers=0),
+        run('view_dropout_filtered_mv2', '1_views', filtered),
+        run('view_dropout_mv0', '1_views', dropout, mv_layers=0),
+        run('layer08_mv2', '4_dino_layer', ['--dino-layers', '8']),
+        run('layer04_mv2', '4_dino_layer', ['--dino-layers', '4']),
+        run('layers04_08_12_mv2', '4_dino_layer', ['--dino-layers', '4', '8', '12']),
+        run('geodesic_mv2', '5_rotation_loss', ['--rotation-loss', 'geodesic']),
+        run('view_dropout_filtered_mv0', '1_views', filtered, mv_layers=0),
+    ]
+    protocol = ('One campaign per dataset (data/mv_* variants; reference data/occlusion_questions_5000 = first '
+                '5000 train / 500 val scenes of occlusion_questions, which only runs the first five runs), '
+                '5000 train / 500 val scenes each. Cached frozen DINOv2 ViT-S/14 tokens (layers 4, 8, 12; '
+                'reference: 12 only). 50000 steps, batch 16, AdamW 1e-4 cosine to 3e-6, warmup 750, '
+                'validation every 2000 steps, best.pt on validation objects_total, seed 1337, 8 object queries. '
+                'Reference model: d_model 256, 2 multi-view blocks, 2 object / 1 camera decoder blocks, layer 12, '
+                'Frobenius rotation loss, 8 views. One change per run. Probes after each run (1/2/4/8 views, '
+                'permutation, occlusion strata). The multi-view need is the gap between 1 and 8 views of '
+                'view_dropout, and between base_mv2 and base_mv0.')
+    return experiments, protocol
+
+
+def multiview_reference_plan():
+    """The first five multiview_variants runs, on the reference dataset (layer 12 only)."""
+    experiments, protocol = multiview_variants_plan()
+    return experiments[:5], protocol
+
+
 PLANS = {'ablation': ablation_plan, 'data_scaling': data_scaling_plan,
          'dinov3_data_scaling': dinov3_data_scaling_plan, 'vision_ablations': vision_ablations_plan,
-         'timing': timing_plan}
+         'timing': timing_plan, 'multiview_variants': multiview_variants_plan,
+         'multiview_reference': multiview_reference_plan}
 # Manifest options of feature campaigns (see run_vision_campaign.py).
 PLAN_OPTIONS = {'vision_ablations': dict(features=FEATURES_DINOV2S, continue_on_failure=True,
                                          min_free_quota_bytes=2_000_000_000, max_allocations=40),
                 # per_node: every node runs the whole plan (run names suffixed with the node).
                 'timing': dict(features=FEATURES_DINOV2S, continue_on_failure=True,
-                               min_free_quota_bytes=2_000_000_000, max_allocations=3, per_node=True)}
+                               min_free_quota_bytes=2_000_000_000, max_allocations=3, per_node=True),
+                # Features path filled in from the dataset name (one cache per dataset and node).
+                'multiview_variants': dict(features={'path': None, 'layers': [4, 8, 12]}, continue_on_failure=True,
+                                           min_free_quota_bytes=2_000_000_000, max_allocations=12),
+                'multiview_reference': dict(features={'path': None, 'layers': [12]}, continue_on_failure=True,
+                                            min_free_quota_bytes=2_000_000_000, max_allocations=12)}
 
 
 def assign_nodes(experiments, nodes):
@@ -179,7 +236,9 @@ def main():
             dataset=str(args.dataset.resolve()), plan=args.plan, nodes=nodes,
             experiments=experiments, code_sha256=hashes, max_allocations=32,
             protocol=protocol)
-        manifest.update(PLAN_OPTIONS.get(args.plan, {}))
+        manifest.update(copy.deepcopy(PLAN_OPTIONS.get(args.plan, {})))
+        if manifest.get('features', {}).get('path', '') is None:
+            manifest['features']['path'] = f'/Data/samuel.cordeiro/dino_features/{args.dataset.resolve().name}_dinov2s'
         manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
         manifest = json.loads(manifest_path.read_text())
         for node in nodes:

@@ -40,11 +40,23 @@ def predict(model, images, device, view_ids=None, aux=False):
     }
 
 
-def drop_views(images, targets):
+def visible_objects(target, view_ids, min_pixels):
+    """Target restricted to the objects with at least min_pixels visible pixels in
+    one of the kept views: the others cannot be seen, so they are not asked for."""
+    visibility = target['visibility']
+    pixels = (visibility['visible_fraction'] * visibility['unoccluded_pixels'])[view_ids]
+    keep = pixels.amax(dim=0) >= min_pixels
+    return dict(target, objects={name: value[keep] for name, value in target['objects'].items()},
+                visibility={name: value[:, keep] for name, value in visibility.items()})
+
+
+def drop_views(images, targets, min_pixels=0):
     """Keep view 0 (the reference frame) and a random subset of the others.
 
     One view count per microbatch (uniform in 1..V), different views per scene.
     Returns the kept tokens, (B, k) camera slots and targets restricted to them.
+    With min_pixels > 0 (cached features only: they carry the visibility), objects
+    absent from every kept view are also removed from the targets.
     """
     B, V = images.shape[:2]
     k = int(torch.randint(1, V + 1, ()))
@@ -53,6 +65,8 @@ def drop_views(images, targets):
     kept = torch.stack([images[b, view_ids[b]] for b in range(B)])
     targets = [dict(t, cameras={name: value[view_ids[b]] for name, value in t['cameras'].items()})
                for b, t in enumerate(targets)]
+    if min_pixels > 0:
+        targets = [visible_objects(t, view_ids[b], min_pixels) for b, t in enumerate(targets)]
     return kept, view_ids, targets
 
 
@@ -216,6 +230,8 @@ def main():
     parser.add_argument('--dino-layers', type=int, nargs='+', default=[12],
                         help='With --features: cached DINO layers, concatenated if several')
     parser.add_argument('--obj-layers', type=int, default=2, help='Object decoder blocks')
+    parser.add_argument('--n-objects', type=int, default=ObjectDecoderConfig().n_objects,
+                        help='Object queries (at least the largest object count of the dataset)')
     parser.add_argument('--cam-layers', type=int, default=1, help='Camera decoder blocks')
     parser.add_argument('--mv-attention', choices=('full', 'per_view'), default='full')
     parser.add_argument('--no-camera-embedding', action='store_true')
@@ -224,6 +240,9 @@ def main():
                         help='DETR auxiliary object losses after every earlier decoder block')
     parser.add_argument('--view-dropout', action='store_true',
                         help='Train on view 0 plus a random subset of the other views')
+    parser.add_argument('--view-dropout-min-pixels', type=int, default=0,
+                        help='With --view-dropout and --features: drop from the targets the objects with '
+                             'fewer visible pixels than this in every kept view (0: keep all objects)')
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--min-lr', type=float, default=3e-6)
     parser.add_argument('--dino-lr', type=float, default=1e-6)
@@ -277,8 +296,11 @@ def main():
         args.n_classes = audit['n_classes']
     if args.n_classes < audit['n_classes']:
         parser.error('n-classes conflicts with actual dataset labels (including no-object class)')
-    if audit['max_objects'] > SceneModelConfig().object_decoder.n_objects:
-        parser.error('Dataset contains more objects than object queries')
+    if args.view_dropout_min_pixels and not (args.view_dropout and args.features):
+        parser.error('--view-dropout-min-pixels needs --view-dropout and --features (visibility)')
+    if audit['max_objects'] > args.n_objects:
+        parser.error(f"Dataset contains up to {audit['max_objects']} objects but only "
+                     f"{args.n_objects} object queries (--n-objects)")
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     torch.set_float32_matmul_precision('high')
@@ -347,7 +369,7 @@ def main():
         feature_dim=384 * len(args.dino_layers) if args.features else 384,
         multiview=MultiViewConfig(n_layers=args.mv_layers, attention=args.mv_attention,
                                   camera_embedding=not args.no_camera_embedding),
-        object_decoder=ObjectDecoderConfig(n_layers=args.obj_layers),
+        object_decoder=ObjectDecoderConfig(n_layers=args.obj_layers, n_objects=args.n_objects),
         camera_decoder=CameraDecoderConfig(n_layers=args.cam_layers),
     )
     for split in audit['splits'].values():
@@ -454,6 +476,7 @@ def main():
         'rotation_loss': scene_loss.rotation_loss,
         'aux_loss': args.aux_loss,
         'view_dropout': args.view_dropout,
+        'view_dropout_min_pixels': args.view_dropout_min_pixels,
     }
     config_path = run_dir / 'config.json'
     if not args.resume:
@@ -528,7 +551,7 @@ def main():
             batch_scenes = len(batch['targets'])
             images, targets, view_ids = batch['images'], batch['targets'], None
             if args.view_dropout:
-                images, view_ids, targets = drop_views(images, targets)
+                images, view_ids, targets = drop_views(images, targets, args.view_dropout_min_pixels)
             pred = predict(model, images, device, view_ids, aux=args.aux_loss)
             if view_ids is not None:
                 pred = select_cameras(pred, view_ids)

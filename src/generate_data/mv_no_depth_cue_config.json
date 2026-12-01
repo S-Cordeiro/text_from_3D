@@ -1,0 +1,68 @@
+{
+  "seed": 42,
+  "splits": {
+    "train": 5000,
+    "val": 500,
+    "test": 500
+  },
+  "render": {
+    "resolution": [224, 224],
+    "samples": 32,
+    "max_bounces": 2,
+    "ground": false
+  },
+  "objects": {
+    "count_range": [3, 4],
+    "types": ["cube", "sphere", "cylinder"],
+    "rotation_mode": "uniform",
+    "position_extent": 2.0,
+    "min_gap": 0.1,
+    "placement_attempts": 1000,
+    "layout_attempts": 100,
+    "color_palette": {
+      "red": [0.75, 0.06, 0.05],
+      "green": [0.08, 0.5, 0.08],
+      "blue": [0.05, 0.15, 0.75],
+      "yellow": [0.8, 0.65, 0.05],
+      "purple": [0.35, 0.06, 0.55],
+      "cyan": [0.05, 0.5, 0.6]
+    },
+    "scale_range": [0.3, 0.75],
+    "linked_scale_axes_by_type": {
+      "cube": [[0, 1, 2]],
+      "sphere": [[0, 1, 2]],
+      "cylinder": [[0, 1, 2]]
+    },
+    "height_range": [0.0, 1.5]
+  },
+  "cameras": {
+    "azimuths_deg": [0, 0, 0, 0, 0, 0, 0, 0],
+    "radius": 8.0,
+    "height": 2.5,
+    "target": [0.0, 0.0, 1.0],
+    "lens_mm": 55.0,
+    "sensor_width_mm": 36.0,
+    "azimuth_jitter_deg": [0, 360],
+    "radius_jitter": [-1, 1],
+    "height_jitter": [-1, 1],
+    "pitch_jitter_deg": [0, 0],
+    "yaw_jitter_deg": [0, 0],
+    "roll_jitter_deg": [-10, 10]
+  },
+  "visibility": {
+    "stride": 2
+  },
+  "occlusion": {
+    "min_occluded_pairs": 2,
+    "max_visible_fraction": 0.5,
+    "min_unoccluded_pixels": 100,
+    "layout_attempts": 300,
+    "min_visible_in_reference": 2,
+    "clear_visible_pixels": 300
+  },
+  "questions": {
+    "per_scene": 16,
+    "max_answer_words": 2
+  },
+  "split_overrides": {}
+}

@@ -227,6 +227,28 @@ resumes, checks every split and can then submit a vision campaign.
 | `visibility.stride` | Enables ray-cast visibility (schema_version 2). One ray per `stride` × `stride` pixel block; 2 by default, about 0.5 s per scene. |
 | `occlusion.min_occluded_pairs` | Minimum number of (object, view) pairs whose `visible_fraction` is at most `occlusion.max_visible_fraction`, counting only pairs with at least `min_unoccluded_pixels`. Objects are re-placed up to `layout_attempts` times, then the last layout is kept with a warning. |
 | `questions` | Enables `questions.json`; keys and defaults in `DEFAULT_SETTINGS` of `questions.py`. |
+| `occlusion.min_hidden_in_reference` | Minimum number of objects almost absent from view 0 (at most `reference_max_visible_pixels` visible pixels, 250 by default: occluded, cut or out of frame) and clearly visible (at least `clear_visible_pixels`, 300 by default) in at least `min_other_views` (2) other views. Layouts failing on view 0 are rejected before the other views are ray-cast. |
+| `occlusion.min_views_per_object` | Every object must be clearly visible in at least this many views. |
+| `objects.height_range` | Lift of each object's lowest point above the ground, sampled per object (default: resting on the ground). |
+| `render.ground` | `false` removes the ground plane, hence also contact points and shadows. |
+
+### Variants that require several views
+
+With `occlusion_questions_config.json`, a vision model trained with random
+view subsets reconstructs objects from view 0 alone almost as well as from
+eight views: every camera sees the whole scene, and fixed sizes plus ground
+contact give depth from one image. Four variants remove this redundancy:
+
+| Configuration | Change | Lever |
+| --- | --- | --- |
+| `mv_hidden_reference_config.json` | Same scenes, plus at least one object hidden from view 0 and clear in two other views | Missing information in view 0 |
+| `mv_partial_coverage_config.json` | 5–7 objects over ±3 m, cameras at 5.5–7 m with ±12° yaw: no camera sees the whole scene; same view-0 requirement | Missing information in each view |
+| `mv_no_depth_cue_config.json` | Isotropic sizes 0.6–1.5 m, objects lifted 0–1.5 m, no ground | Single-view depth is ambiguous (size vs distance) |
+| `mv_combined_config.json` | Partial coverage and no depth cue together | Both |
+
+Variable sizes bring back size: targets keep `scale` and `dimensions`, but the
+vision model and the questions still assume fixed sizes. `scripts/scene_contact_sheet.py`
+draws the views of each scene with its per-object visibility table.
 
 ### Visibility
 

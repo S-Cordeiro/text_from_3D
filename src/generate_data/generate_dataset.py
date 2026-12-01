@@ -98,9 +98,10 @@ def reset_scene(config, seed):
     scene.world.use_nodes = True
     scene.world.node_tree.nodes["Background"].inputs[0].default_value = (0.35, 0.35, 0.35, 1)
     scene.world.node_tree.nodes["Background"].inputs[1].default_value = 0.8
-    bpy.ops.mesh.primitive_plane_add(size=200)
-    bpy.context.object.name = "Ground"
-    bpy.context.object.data.materials.append(material("Ground", (0.45, 0.45, 0.45)))
+    if config["render"].get("ground", True):
+        bpy.ops.mesh.primitive_plane_add(size=200)
+        bpy.context.object.name = "Ground"
+        bpy.context.object.data.materials.append(material("Ground", (0.45, 0.45, 0.45)))
     bpy.ops.object.light_add(type="AREA", location=(1, -3, 8))
     bpy.context.object.data.energy = 1200
     bpy.context.object.data.shape = "DISK"
@@ -157,8 +158,13 @@ def place_objects(objects, spec, rng):
             else:
                 break
         if len(occupied) == len(objects):
-            for (_, obj, _), (x, y, _), (_, height) in zip(objects, occupied, footprints):
-                obj.location = (x, y, height)
+            # Optional lift of each object's lowest point above the ground. Without
+            # it, the contact point gives depth from a single view. Disjoint XY
+            # disks still prevent intersections.
+            lifts = ([rng.uniform(*spec["height_range"]) for _ in objects]
+                     if "height_range" in spec else [0.0] * len(objects))
+            for (_, obj, _), (x, y, _), (_, height), lift in zip(objects, occupied, footprints, lifts):
+                obj.location = (x, y, height + lift)
             break
     else:
         raise ValueError(
@@ -325,6 +331,31 @@ def compute_visibility(scene, objects, cameras, stride=2):
     return views
 
 
+def hidden_in_reference(visibility, spec):
+    """Indices of objects almost absent from view 0 (occluded, cut or out of frame)
+    that are clearly visible in at least `min_other_views` other views: their
+    information exists only in the other cameras."""
+    limit = spec.get("reference_max_visible_pixels", 250)
+    clear = spec.get("clear_visible_pixels", 300)
+    needed = spec.get("min_other_views", 2)
+    return [i for i, record in enumerate(visibility[0])
+            if record["visible_pixels"] <= limit
+            and sum(view[i]["visible_pixels"] >= clear for view in visibility[1:]) >= needed]
+
+
+def reference_visible(view, spec):
+    """Number of objects clearly visible in a view (records of one camera)."""
+    return sum(r["visible_pixels"] >= spec.get("clear_visible_pixels", 300) for r in view)
+
+
+def reference_satisfied(visibility, spec):
+    """View-0 part of the requirement: objects hidden from view 0 but clear elsewhere,
+    and enough objects clear in view 0 to locate the reference frame (without a
+    ground, the objects are the only landmarks)."""
+    return (len(hidden_in_reference(visibility, spec)) >= spec.get("min_hidden_in_reference", 0)
+            and reference_visible(visibility[0], spec) >= spec.get("min_visible_in_reference", 0))
+
+
 def occlusion_satisfied(visibility, spec):
     """Check the optional per-scene occlusion requirement."""
     occluded = sum(
@@ -332,7 +363,14 @@ def occlusion_satisfied(visibility, spec):
         if record["unoccluded_pixels"] >= spec.get("min_unoccluded_pixels", 100)
         and record["visible_fraction"] <= spec.get("max_visible_fraction", 0.5)
     )
-    return occluded >= spec.get("min_occluded_pairs", 0)
+    if occluded < spec.get("min_occluded_pairs", 0) or not reference_satisfied(visibility, spec):
+        return False
+    # Every object clearly visible somewhere, so no answer depends on an object
+    # that no camera shows.
+    clear = spec.get("clear_visible_pixels", 300)
+    views_needed = spec.get("min_views_per_object", 0)
+    return all(sum(view[i]["visible_pixels"] >= clear for view in visibility) >= views_needed
+               for i in range(len(visibility[0])))
 
 
 def ground_truth(scene, objects, cameras, seed, split, index, visibility=None, stride=None):
@@ -413,6 +451,10 @@ def validate_config(config):
             raise ValueError(f"{name} doit être un intervalle fini ordonné.")
     if "scale" in spec:
         vector(spec["scale"], "objects.scale", positive=True)
+    if "height_range" in spec:
+        bounds(spec["height_range"], "objects.height_range")
+        if spec["height_range"][0] < 0:
+            raise ValueError("objects.height_range doit être positif ou nul (au-dessus du sol).")
     per_type = spec.get("scale_ranges_by_type", {})
     if not isinstance(per_type, dict) or set(per_type) - OBJECT_FACTORIES.keys():
         raise ValueError("objects.scale_ranges_by_type doit associer des types connus à des intervalles XYZ.")
@@ -478,6 +520,14 @@ def validate_config(config):
     max_bounces = config["render"].get("max_bounces", 2)
     if not isinstance(max_bounces, int) or max_bounces < 0:
         raise ValueError("max_bounces doit être un entier positif ou nul.")
+    if not isinstance(config["render"].get("ground", True), bool):
+        raise ValueError("render.ground doit être un booléen.")
+    occlusion = config.get("occlusion", {})
+    for key in ("min_hidden_in_reference", "min_visible_in_reference", "reference_max_visible_pixels",
+                "clear_visible_pixels",
+                "min_other_views", "min_views_per_object"):
+        if not isinstance(occlusion.get(key, 0), int) or occlusion.get(key, 0) < 0:
+            raise ValueError(f"occlusion.{key} doit être un entier positif ou nul.")
     stride = config.get("visibility", {}).get("stride", 2)
     if not isinstance(stride, int) or stride < 1:
         raise ValueError("visibility.stride doit être un entier strictement positif.")
@@ -501,10 +551,22 @@ def build_scene(settings, seed):
         # Re-place the same objects until enough views contain occlusions;
         # keep the last layout if the attempts run out.
         layout_rng = random.Random(seed ^ 0x0CC1)
+        hidden_needed = occlusion.get("min_hidden_in_reference", 0)
+        visible_needed = occlusion.get("min_visible_in_reference", 0)
+        limit = occlusion.get("reference_max_visible_pixels", 250)
         for _ in range(occlusion.get("layout_attempts", 30)):
-            if occlusion_satisfied(visibility, occlusion):
+            if visibility is not None and occlusion_satisfied(visibility, occlusion):
                 break
             place_objects(objects, settings["objects"], layout_rng)
+            if hidden_needed or visible_needed:
+                # Cheap rejection on view 0 alone (1/8 of the ray casts).
+                first = compute_visibility(scene, objects, cameras[:1], stride)[0]
+                if (sum(r["visible_pixels"] <= limit for r in first) < hidden_needed
+                        or reference_visible(first, occlusion) < visible_needed):
+                    visibility = None
+                    continue
+            visibility = compute_visibility(scene, objects, cameras, stride)
+        if visibility is None:
             visibility = compute_visibility(scene, objects, cameras, stride)
     return scene, objects, cameras, visibility, stride
 
@@ -534,8 +596,21 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--resume", action="store_true",
                         help="complete an interrupted run in --output with its saved configuration")
+    parser.add_argument("--shard", default="0/1",
+                        help="K/N: render only scenes whose index is K modulo N, so N processes can "
+                             "share a split (questions are then skipped: --no-questions is implied)")
+    parser.add_argument("--no-questions", action="store_true",
+                        help="skip questions.json (generate them afterwards with questions.py --overwrite)")
     argv = sys.argv[sys.argv.index("--")+1:] if "--" in sys.argv else sys.argv[1:]
     args = parser.parse_args(argv)
+    try:
+        shard, shards = (int(v) for v in args.shard.split("/"))
+    except ValueError:
+        parser.error("--shard attend K/N, par exemple 0/3.")
+    if not 0 <= shard < shards:
+        parser.error("--shard K/N : 0 <= K < N.")
+    # The answer balancer runs over a whole split in order: shards cannot share it.
+    with_questions = not args.no_questions and shards == 1
     if args.resume:
         saved = args.output / "generation_config.json"
         if not saved.is_file():
@@ -570,14 +645,18 @@ def main():
         split_dir = args.output / split
         split_dir.mkdir(exist_ok=True)
         # A scene directory appears by atomic rename, so leftovers of an
-        # interrupted render are incomplete temporaries.
-        for stale in split_dir.glob(".scene_*"):
+        # interrupted render are incomplete temporaries. Each shard only removes
+        # its own: the other shards may be rendering at the same time.
+        prefix = ".scene_" if shards == 1 else f".scene_s{shard}of{shards}_"
+        for stale in split_dir.glob(prefix + "*"):
             shutil.rmtree(stale)
         # Answer counts are balanced across the whole split.
         balancer = scene_questions.AnswerBalancer()
-        for index in range(count):
+        for index in range(shard, count, shards):
             seed = scene_seed(config["seed"], split, index)
             settings = effective[split]
+            if not with_questions:
+                settings = {k: v for k, v in settings.items() if k != "questions"}
             destination = split_dir / f"scene_{index:06d}"
             if destination.exists():  # Only with --resume.
                 replay_questions(destination, settings, seed, balancer)
@@ -585,7 +664,7 @@ def main():
             scene, objects, cameras, visibility, stride = build_scene(settings, seed)
             if visibility is not None and not occlusion_satisfied(visibility, settings.get("occlusion", {})):
                 print(f"Warning: occlusion requirement not met for {split}/{index}", flush=True)
-            temporary = Path(tempfile.mkdtemp(prefix=".scene_", dir=split_dir))
+            temporary = Path(tempfile.mkdtemp(prefix=prefix, dir=split_dir))
             try:
                 for view, camera in enumerate(cameras):
                     scene.camera = camera
